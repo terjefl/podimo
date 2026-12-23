@@ -30,30 +30,19 @@ def _token_path(config: Config, key: str) -> Path:
     return Path(config.yield_dir) / ".tokens" / f"{key}.json"
 
 
-def load_cached_token(key: str, config: Config, allow_expired: bool = False) -> Optional[str]:
-    """
-    The cached token, or None. "Expired" is our own token_cache_time, not a limit set
-    by Podimo, so an expired token (``allow_expired``) usually still works.
-    """
-    path = _token_path(config, key)
-    if not path.exists():
-        return None
+def load_cached_token(key: str, config: Config) -> Optional[str]:
+    """The saved token, or None. It has no expiry date; it is used until Podimo rejects it."""
     try:
-        data = json.loads(path.read_text())
-        if allow_expired or data.get("expires", 0) > time():
-            return data["token"]
+        return json.loads(_token_path(config, key).read_text())["token"]
     except Exception:
-        pass
-    return None
+        return None
 
 
 def save_token(key: str, token: str, config: Config):
     path = _token_path(config, key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "token": token,
-        "expires": time() + config.api.token_cache_time,
-    }))
+    write_text_atomic(path, json.dumps({"token": token}))
+    log("[INFO] Authentication successful, token saved")
 
 
 # --- Podimo client context manager ---
@@ -68,21 +57,11 @@ async def get_podimo_client(config: Config):
         config.auth.locale,
     )
     client.scraper = cloudscraper.create_scraper()
+    client.on_login = lambda token: save_token(key, token, config)
     client.token = load_cached_token(key, config)
     if not client.token:
         log("[INFO] Authenticating with Podimo...")
-        try:
-            await client.podimoLogin()
-        except Exception as exc:
-            # Podimo turns guest sign-in, the first login step, off now and then. The
-            # previous token is kept as is, so the next run tries a new login again.
-            client.token = load_cached_token(key, config, allow_expired=True)
-            if not client.token:
-                raise
-            log(f"[WARN] Authentication failed, using the previous token: {exc}")
-        else:
-            save_token(key, client.token, config)
-            log("[INFO] Authentication successful, token cached")
+        await client.podimoLogin()
     yield client
 
 

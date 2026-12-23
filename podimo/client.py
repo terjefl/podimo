@@ -1,9 +1,28 @@
 import asyncio
 import logging
 
-from podimo.utils import randomFlyerId, generateHeaders as gHdrs, async_wrap
+from podimo.utils import generateHeaders as gHdrs, async_wrap
 
 GRAPHQL_URL = "https://podimo.com/graphql"
+
+# Logins per client, i.e. per harvest: the first, plus one more for a harvest retry. Keeps
+# a rejected token or password from causing one login attempt per podcast.
+MAX_LOGINS = 2
+
+
+class Unauthorized(RuntimeError):
+    """Podimo rejected the token (or the credentials)."""
+
+
+def is_unauthorized(errors) -> bool:
+    """True if a GraphQL error carries extensions.exception.code "unauthorized"."""
+    for error in errors if isinstance(errors, list) else []:
+        try:
+            if error["extensions"]["exception"]["code"] == "unauthorized":
+                return True
+        except (KeyError, TypeError):
+            pass
+    return False
 
 
 class PodimoClient:
@@ -14,6 +33,8 @@ class PodimoClient:
         self.locale = locale
         self.token = None
         self.scraper = None
+        self.logins = 0
+        self.on_login = None  # called with the new token after each successful login
 
     def generateHeaders(self, authorization):
         return gHdrs(authorization, self.locale)
@@ -23,7 +44,7 @@ class PodimoClient:
         if not isinstance(errors, list):
             return ""
         messages = [str(e["message"]) for e in errors if isinstance(e, dict) and e.get("message")]
-        summary = " ".join("; ".join(messages).split())
+        summary = " ".join("; ".join(dict.fromkeys(messages)).split())
         if self.username:
             summary = summary.replace(self.username, "<email>")
         return f" ({summary[:200]})" if summary else ""
@@ -49,57 +70,31 @@ class PodimoClient:
             result = body.get("data")
             if result is None:
                 reason = self.errorSummary(body.get("errors"))
-                raise RuntimeError(f"Podimo returned no data for query: {query.strip()[:40]}...{reason}")
+                error = Unauthorized if is_unauthorized(body.get("errors")) else RuntimeError
+                raise error(f"Podimo returned no data for query: {query.strip()[:40]}...{reason}")
             return result
         raise RuntimeError(f"Podimo rate limited after 5 attempts: {query.strip()[:40]}...")
 
-    async def getPreregisterToken(self):
-        headers = self.generateHeaders(None)
-        query = """
-            query AuthorizationPreregisterUser($locale: String!, $countryCode: String, $appsFlyerId: String) {
-                tokenWithPreregisterUser(
-                    locale: $locale
-                    countryCode: $countryCode
-                    source: MOBILE
-                    appsFlyerId: $appsFlyerId
-                    currentCountry: $countryCode
-                ) {
-                    token
-                }
-            }
-        """
-        variables = {"locale": self.locale, "countryCode": self.region, "appsFlyerId": randomFlyerId()}
-        result = await self.post(headers, query, variables)
-        self.preauth_token = result["tokenWithPreregisterUser"]["token"]
-        if not self.preauth_token:
-            raise RuntimeError("Podimo did not provide a preauth token")
-        return self.preauth_token
-
-    async def getOnboardingId(self):
-        headers = self.generateHeaders(self.preauth_token)
-        query = """
-            query OnboardingQuery {
-                userOnboardingFlow {
-                    id
-                }
-            }
-        """
-        variables = {"locale": self.locale, "countryCode": self.region}
-        result = await self.post(headers, query, variables)
-        self.prereg_id = result["userOnboardingFlow"]["id"]
-        return self.prereg_id
+    async def authorizedPost(self, query, variables):
+        """post() with the account token; if Podimo rejects the token, log in again and retry once."""
+        try:
+            return await self.post(self.generateHeaders(self.token), query, variables)
+        except Unauthorized as exc:
+            if self.logins >= MAX_LOGINS:
+                raise
+            logging.warning(f"Podimo rejected the token, logging in again: {exc}")
+            await self.podimoLogin()
+            return await self.post(self.generateHeaders(self.token), query, variables)
 
     async def podimoLogin(self):
-        await self.getPreregisterToken()
-        await self.getOnboardingId()
-        headers = self.generateHeaders(self.preauth_token)
+        self.logins += 1
+        headers = self.generateHeaders(None)
         query = """
-            query AuthorizationAuthorize($email: String!, $password: String!, $locale: String!, $preregisterId: String) {
+            query AuthorizationAuthorize($email: String!, $password: String!, $locale: String!) {
                 tokenWithCredentials(
                     email: $email
                     password: $password
                     locale: $locale
-                    preregisterId: $preregisterId
                 ) {
                     token
                 }
@@ -109,19 +104,19 @@ class PodimoClient:
             "email": self.username,
             "password": self.password,
             "locale": self.locale,
-            "preregisterId": self.prereg_id,
         }
         result = await self.post(headers, query, variables)
         token_data = result.get("tokenWithCredentials")
         if not token_data:
             raise ValueError("Invalid Podimo credentials — did not receive tokenWithCredentials")
-        self.token = token_data["token"]
-        if not self.token:
+        if not token_data["token"]:
             raise ValueError("Invalid Podimo credentials — did not receive token")
+        self.token = token_data["token"]
+        if self.on_login:
+            self.on_login(self.token)
         return self.token
 
     async def getPodcasts(self, podcast_id: str, limit: int = None):
-        headers = self.generateHeaders(self.token)
         query = """
             query ChannelEpisodesQuery($podcastId: String!, $limit: Int!, $offset: Int!, $sorting: PodcastEpisodeSorting) {
                 episodes: podcastEpisodes(
@@ -175,7 +170,7 @@ class PodimoClient:
                 "offset": offset,
                 "sorting": "PUBLISHED_DESCENDING",
             }
-            result = await self.post(headers, query, variables)
+            result = await self.authorizedPost(query, variables)
             if full_result is None:
                 full_result = result
             else:

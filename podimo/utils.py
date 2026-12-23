@@ -18,7 +18,7 @@
 # permissions and limitations under the Licence.
 
 from email.utils import parseaddr
-from random import choice, randint
+from random import choice
 from hashlib import sha256
 import asyncio
 from functools import wraps, partial
@@ -29,12 +29,6 @@ def randomHexId(length: int):
     for _ in range(length):
         string.append(choice(hex_chars))
     return "".join(string)
-
-
-def randomFlyerId():
-    a = randint(1000000000000, 9999999999999)
-    b = randint(1000000000000, 9999999999999)
-    return str(f"{a}-{b}")
 
 
 def token_key(username, password):
