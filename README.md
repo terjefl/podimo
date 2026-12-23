@@ -144,7 +144,7 @@ auth:
 ```yaml
 api:
   max_concurrent_downloads: 3   # Max simultaneous episode downloads (default: 3)
-  token_cache_time: 432000      # Auth token lifetime in seconds (default: 5 days)
+  token_cache_time: 432000      # Seconds before a new login; the old token is still used if that login fails (default: 5 days)
   inter_podcast_delay: 10       # Seconds to wait between podcasts during harvest (default: 10)
   harvest_retry_delay: 30       # Seconds before the one retry of a podcast whose harvest failed (default: 30)
   mp3_bitrate: "128k"           # MP3 bitrate used when transcoding HLS streams (default: 128k)

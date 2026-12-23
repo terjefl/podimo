@@ -30,13 +30,17 @@ def _token_path(config: Config, key: str) -> Path:
     return Path(config.yield_dir) / ".tokens" / f"{key}.json"
 
 
-def load_cached_token(key: str, config: Config) -> Optional[str]:
+def load_cached_token(key: str, config: Config, allow_expired: bool = False) -> Optional[str]:
+    """
+    The cached token, or None. "Expired" is our own token_cache_time, not a limit set
+    by Podimo, so an expired token (``allow_expired``) usually still works.
+    """
     path = _token_path(config, key)
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text())
-        if data.get("expires", 0) > time():
+        if allow_expired or data.get("expires", 0) > time():
             return data["token"]
     except Exception:
         pass
@@ -67,9 +71,18 @@ async def get_podimo_client(config: Config):
     client.token = load_cached_token(key, config)
     if not client.token:
         log("[INFO] Authenticating with Podimo...")
-        await client.podimoLogin()
-        save_token(key, client.token, config)
-        log("[INFO] Authentication successful, token cached")
+        try:
+            await client.podimoLogin()
+        except Exception as exc:
+            # Podimo turns guest sign-in, the first login step, off now and then. The
+            # previous token is kept as is, so the next run tries a new login again.
+            client.token = load_cached_token(key, config, allow_expired=True)
+            if not client.token:
+                raise
+            log(f"[WARN] Authentication failed, using the previous token: {exc}")
+        else:
+            save_token(key, client.token, config)
+            log("[INFO] Authentication successful, token cached")
     yield client
 
 
