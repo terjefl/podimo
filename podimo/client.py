@@ -18,6 +18,16 @@ class PodimoClient:
     def generateHeaders(self, authorization):
         return gHdrs(authorization, self.locale)
 
+    def errorSummary(self, errors) -> str:
+        """The GraphQL error messages as " (a; b)", or "". Ends up on the public /status, so no email."""
+        if not isinstance(errors, list):
+            return ""
+        messages = [str(e["message"]) for e in errors if isinstance(e, dict) and e.get("message")]
+        summary = " ".join("; ".join(messages).split())
+        if self.username:
+            summary = summary.replace(self.username, "<email>")
+        return f" ({summary[:200]})" if summary else ""
+
     async def post(self, headers, query, variables):
         for attempt in range(5):
             response = await async_wrap(self.scraper.post)(
@@ -35,9 +45,11 @@ class PodimoClient:
                 continue
             if response.status_code != 200:
                 raise RuntimeError(f"Podimo returned {response.status_code} for query: {query.strip()[:40]}...")
-            result = response.json().get("data")
+            body = response.json()
+            result = body.get("data")
             if result is None:
-                raise RuntimeError(f"Podimo returned no data for query: {query.strip()[:40]}")
+                reason = self.errorSummary(body.get("errors"))
+                raise RuntimeError(f"Podimo returned no data for query: {query.strip()[:40]}...{reason}")
             return result
         raise RuntimeError(f"Podimo rate limited after 5 attempts: {query.strip()[:40]}...")
 
